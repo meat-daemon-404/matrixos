@@ -62,8 +62,12 @@ export function linearRegression(points: readonly (readonly [number, number])[])
 
   const slope = sxy / sxx;
   const intercept = meanY - slope * meanX;
-  const r2 = syy === 0 ? 1 : (sxy * sxy) / (sxx * syy);
-  const ssRes = Math.max(0, syy - slope * sxy);
+  const predict = (x: number) => meanY + slope * (x - meanX);
+  // 接近完全拟合时，syy - slope * sxy 会把真实的小残差消成 0。
+  // 用与图中残差相同的预测值逐项累加，也避免 R² 公式里的大数乘积溢出。
+  let ssRes = 0;
+  for (const [x, y] of points) ssRes += (y - predict(x)) ** 2;
+  const r2 = syy === 0 ? 1 : Math.max(0, 1 - ssRes / syy);
   const residualStdError = n > 2 ? Math.sqrt(ssRes / (n - 2)) : 0;
 
   return {
@@ -72,16 +76,14 @@ export function linearRegression(points: readonly (readonly [number, number])[])
     r2,
     residualStdError,
     n,
-    predict: (x: number) => slope * x + intercept,
+    predict,
   };
 }
 
 /**
- * 95% 置信带半宽（mean response）。
+ * 均值响应的置信带半宽（默认 95%）。
  *
- * 公式：t(0.975, n-2) * s * sqrt(1/n + (x - x̄)² / Sxx)
- * t 分位用 Cornish–Fisher 展开近似，n ≥ 8 时误差 < 0.5%，足够画图；
- * n < 8 时退回保守常数，避免小样本给出过窄的带（比过宽更危险）。
+ * 公式：t((1 + level) / 2, n-2) * s * sqrt(1/n + (x - x̄)² / Sxx)
  */
 export function confidenceHalfWidth(
   fit: LinearFit,
@@ -97,13 +99,44 @@ export function confidenceHalfWidth(
   return t * residualStdError * Math.sqrt(1 / n + (dx * dx) / sxx);
 }
 
-/** 双尾 t 分位近似（Cornish–Fisher）。df 越大越接近正态。 */
+/**
+ * 小整数自由度的双尾 t 分位。令 t = √df · tan(θ)，则中心概率为
+ * ∫₀ᶿ cos^(df-1)(u) du / ∫₀^(π/2) cos^(df-1)(u) du。
+ * 用分部积分递推算面积，再在有界角度内二分，避免引入统计库。
+ */
+function smallSampleT(level: number, df: number): number {
+  const halfPi = Math.PI / 2;
+  const area = (theta: number): number => {
+    const sin = Math.sin(theta);
+    const cos = Math.cos(theta);
+    const power = df - 1;
+    let value = power % 2 === 0 ? theta : sin;
+    for (let k = 2 + (power % 2); k <= power; k += 2) {
+      value = (sin * cos ** (k - 1) + (k - 1) * value) / k;
+    }
+    return value;
+  };
+  // 与 inverseNormalCdf 的单尾上限一致，防止 level=1 得到无穷大。
+  const target = Math.min(level, 1 - 2e-12) * area(halfPi);
+  let lo = 0;
+  let hi = halfPi;
+  for (let i = 0; i < 52; i += 1) {
+    const mid = (lo + hi) / 2;
+    if (area(mid) < target) lo = mid;
+    else hi = mid;
+  }
+  return Math.sqrt(df) * Math.tan((lo + hi) / 2);
+}
+
+/** 双尾 t 分位。df 越大越接近正态。 */
 export function tQuantile(level: number, df: number): number {
-  const p = (1 + clamp01(level)) / 2; // 双尾 → 单尾
+  const confidence = clamp01(level);
+  if (confidence === 0) return 0;
+  const p = (1 + confidence) / 2; // 双尾 → 单尾
   const z = inverseNormalCdf(p);
   if (df <= 0) return z;
   if (df < 8) {
-    // 小样本保守放大，宁宽勿窄
+    // 保留原 95% 查表值；其余小样本置信度按实际 level 求解。
     const table: Record<number, number> = {
       1: 12.706,
       2: 4.303,
@@ -113,7 +146,11 @@ export function tQuantile(level: number, df: number): number {
       6: 2.447,
       7: 2.365,
     };
-    return table[Math.round(df)] ?? z * 1.15;
+    const reference = table[Math.round(df)] ?? z * 1.15;
+    if (confidence === 0.95 || !Number.isInteger(df)) return reference;
+    const value = smallSampleT(confidence, df);
+    // 表值舍入到三位小数，避免极接近 95% 时提高置信度反而缩窄置信带。
+    return confidence < 0.95 ? Math.min(value, reference) : Math.max(value, reference);
   }
   // Cornish–Fisher: t ≈ z + (z³+z)/(4df) + (5z⁵+16z³+3z)/(96df²)
   const z2 = z * z;

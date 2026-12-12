@@ -75,6 +75,19 @@ test('负相关斜率为负', () => {
   approx(fit.r2, 1);
 });
 
+test('大斜率的近直线仍保留小残差和非零置信带', () => {
+  const pts: [number, number][] = [[0, 1], [1, 1e8 - 1], [2, 2e8 - 1], [3, 3e8 + 1]];
+  const fit = linearRegression(pts);
+  assert.deepEqual(residuals(pts, fit).map(({ r }) => r), [1, -1, -1, 1]);
+  approx(fit.residualStdError, Math.SQRT2);
+  assert.ok(confidenceHalfWidth(fit, 1.5, 1.5, 5) > 0);
+});
+
+test('大尺度坐标的 R² 不因乘积溢出变成 NaN', () => {
+  const fit = linearRegression([[0, 0], [1e90, 1e90], [2e90, 2e90]]);
+  approx(fit.r2, 1);
+});
+
 /* ---------------------------------------------------------- confidence */
 
 test('置信带在均值处最窄、离均值越远越宽', () => {
@@ -99,6 +112,32 @@ test('n<3 或 sxx<=0 → 置信带 0（小样本不给假精确的窄带）', ()
 test('小样本 t 分位查表', () => {
   assert.equal(tQuantile(0.95, 1), 12.706);
   assert.equal(tQuantile(0.95, 4), 2.776);
+});
+
+test('小样本不同置信度对应不同的 t 分位，不复用 95% 表', () => {
+  approx(tQuantile(0.90, 1), 6.313751515, 1e-8);
+  approx(tQuantile(0.99, 2), 9.924843201, 1e-8);
+  approx(tQuantile(0.97, 5), 3.002874974, 1e-8);
+  approx(tQuantile(0.90, 7), 1.894578605, 1e-8);
+  for (let df = 1; df <= 7; df += 1) {
+    assert.equal(tQuantile(0, df), 0);
+    assert.ok(Number.isFinite(tQuantile(1, df)));
+    assert.ok(tQuantile(0.90, df) < tQuantile(0.95, df));
+    assert.ok(tQuantile(0.95, df) < tQuantile(0.99, df));
+    assert.ok(tQuantile(0.95 - 1e-9, df) <= tQuantile(0.95, df));
+    assert.ok(tQuantile(0.95, df) <= tQuantile(0.95 + 1e-9, df));
+  }
+});
+
+test('四个观测点的置信带随界面所选置信度变化', () => {
+  const pts: [number, number][] = [[0, 1], [1, 2], [2, 1], [3, 4]];
+  const fit = linearRegression(pts);
+  const { meanX, sxx } = meanAndSxx(pts.map(([x]) => x));
+  const half = (level: number) => confidenceHalfWidth(fit, meanX, meanX, sxx, level);
+  approx(half(0), 0);
+  approx(half(0.90), 2.919985580 * Math.sqrt(1.4 / 4), 1e-8);
+  approx(half(0.99), 9.924843201 * Math.sqrt(1.4 / 4), 1e-8);
+  assert.ok(half(0.90) < half(0.95) && half(0.95) < half(0.99));
 });
 
 test('df 越大越接近正态（1.96）', () => {
