@@ -111,7 +111,7 @@ pnpm --filter @matrixos/microsite-18-prejob-multiverse typecheck
 | `xz-meta.json` | 采集元信息：来源、采集时间、统计年度 2025、字段覆盖率 | 用（来源标注） |
 | `xz-spec-details.json` | 2.6 MB 专业详情（课程、学长建议、去向） | 不用（懒加载，见 `use-heavy-detail.ts`） |
 
-采集口径、合规边界与回链要求见 [docs/03-xz-integration/02-compliance.md](../../../docs/03-xz-integration/02-compliance.md)：
+采集口径见 [校准表元数据](./src/lib/career-calibration.ts)，引用及回链要求见 [数据集访问层说明](./src/lib/xz-data.ts)：
 **事实与聚合统计值可用，创作表达不整体搬运；必须标注来源、必须回链原站、不得伪装成自有内容。**
 本站台账每一条 seed 的 `anchor` 都回链到该路径代表专业的原站详情页，README 与页面页脚均标注来源。
 
@@ -172,8 +172,7 @@ pnpm --filter @matrixos/microsite-18-prejob-multiverse typecheck
   是模型对成功概率的估计。两者含义不同，**不可相乘、平均或互相替换**
   （`src/lib/xz-data.ts` 的注释里也明令禁止）。
 - 面板上并排展示学职数据与推演结果时，两栏**不做因果连线** ——
-  [docs/03-xz-integration/03-integration-implementation.md](../../../docs/03-xz-integration/03-integration-implementation.md)
-  §7 第一条遗留项正是「让决策树真正消费这些数据」，本站的校准是朝这个方向的**有限**一步：
+  [校准脚本](./tools/derive-career-calibration.mjs) 只把学职数据用于有限的相对校准：
   只让数据调整相对权重，不让数据冒充绝对量级。
 
 ### 重新生成
@@ -310,7 +309,7 @@ node scripts/microsite-verify.mjs --site=18-prejob-multiverse
 - `matrix-app.manifest.json`：符合 `specs/contracts/matrix-app-manifest.schema.json`，供 hub 星轨注册
 
 完工规范见 [docs/02-engineering/08-microsite-workbench.md](../../../docs/02-engineering/08-microsite-workbench.md)。
-学职平台接入的来龙去脉见 [docs/03-xz-integration/](../../../docs/03-xz-integration/)。
+学职平台接入可从 [数据访问层](./src/lib/xz-data.ts) 和 [校准脚本](./tools/derive-career-calibration.mjs) 查起。
 
 ---
 
