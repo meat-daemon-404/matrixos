@@ -23,7 +23,45 @@ export interface LinearFit {
   /** 样本数 */
   n: number;
   /** 预测值 y = slope * x + intercept */
-  predict: (x: number) => number;
+  predict: ((x: number) => number) & {
+    /** 附在预测函数上：调用方改用自定义预测时，不沿用旧模型的残差或基准。 */
+    residual?: (x: number, y: number) => number;
+    local?: { x: number; y: number; meanX: number; fit: LinearFit };
+  };
+}
+
+/** Dekker 乘积拆分：即使 slope * x 吞掉小量，也能在残差中扣回乘积低位。 */
+function detrend(x: number, y: number, slope: number): number {
+  const product = slope * x;
+  const a = 134217729 * x; // 2^27 + 1
+  const b = 134217729 * slope;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return y - product;
+  const xh = a - (a - x);
+  const mh = b - (b - slope);
+  const xl = x - xh;
+  const ml = slope - mh;
+  const low = (xh * mh - product + xl * mh + xh * ml) + xl * ml;
+  return y - product - low;
+}
+
+/** 大偏移会吞掉均值的小数部分。以靠近 0 的观测值作原点，普通数据仍用原坐标。 */
+function moments(values: readonly number[]) {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const value of values) {
+    min = Math.min(min, value);
+    max = Math.max(max, value);
+  }
+  const near = min > 0 ? min : max < 0 ? max : 0;
+  // 当偏移量超过跨度 2^10 倍时，直接计算将损失至少 10 位有效二进制精度。
+  const origin = Math.abs(near) > 1024 * (max - min || 2) ? near : 0;
+  if (max === min) return { origin, mean: min - origin, ss: 0 };
+  let sum = 0;
+  for (const value of values) sum += value - origin;
+  const mean = sum / values.length;
+  let ss = 0;
+  for (const value of values) ss += (value - origin - mean) ** 2;
+  return { origin, mean, ss };
 }
 
 /** 最小二乘直线拟合。样本不足 2 个或 x 全等时返回退化结果。 */
@@ -39,49 +77,61 @@ export function linearRegression(points: readonly (readonly [number, number])[])
   };
   if (n < 2) return degenerate;
 
-  let sumX = 0;
-  let sumY = 0;
-  for (const [x, y] of points) {
-    sumX += x;
-    sumY += y;
-  }
-  const meanX = sumX / n;
-  const meanY = sumY / n;
-
-  let sxx = 0;
-  let sxy = 0;
-  let syy = 0;
-  for (const [x, y] of points) {
-    const dx = x - meanX;
-    const dy = y - meanY;
-    sxx += dx * dx;
-    sxy += dx * dy;
-    syy += dy * dy;
-  }
+  const { origin: x0, mean: meanX, ss: sxx } = moments(points.map(([x]) => x));
   if (sxx === 0) return degenerate;
-
-  const slope = sxy / sxx;
-  const intercept = meanY - slope * meanX;
-  const r2 = syy === 0 ? 1 : (sxy * sxy) / (sxx * syy);
-  const ssRes = Math.max(0, syy - slope * sxy);
+  const { origin: y0, mean: meanY, ss: syy } = moments(points.map(([, y]) => y));
+  let sxy = 0;
+  for (const [x, y] of points) sxy += (x - x0 - meanX) * (y - y0 - meanY);
+  // 先减去大致趋势，再对剩余的小量拟合一次。直接 y - predict(x) 会把
+  // 小于绝对预测值半个 ulp 的真实残差舍掉；单用均值中心化又会吞掉靠近 0 的点。
+  function refine(trend: number) {
+    const [xa, ya] = points[0]!;
+    const anchor = detrend(xa - x0, ya - y0, trend);
+    let sum = 0;
+    let cross = 0;
+    for (const [x, y] of points) {
+      const z = detrend(x - x0, y - y0, trend) - anchor;
+      sum += z;
+      cross += (x - x0 - meanX) * z;
+    }
+    const delta = cross / sxx;
+    return { delta, anchor, offset: sum / n - delta * meanX };
+  }
+  const initial = sxy / sxx;
+  const first = refine(initial);
+  const trend = initial + first.delta;
+  // 首次修正改变了高位时，在新基准上重算低位；精确共线时剩余量就是常数。
+  const { delta, anchor, offset } = trend === initial ? first : refine(trend);
+  const intercept = anchor + offset;
+  const slope = trend + delta;
+  const residual = (x: number, y: number) => detrend(x, y, trend) - anchor - (delta * x + offset);
+  const predict = Object.assign((x: number) => slope * x + intercept, { residual });
+  let ssRes = 0;
+  for (const [x, y] of points) ssRes += residual(x - x0, y - y0) ** 2;
+  const r2 = syy === 0 ? 1 : Math.max(0, 1 - ssRes / syy);
   const residualStdError = n > 2 ? Math.sqrt(ssRes / (n - 2)) : 0;
 
+  const fit = { slope, intercept, r2, residualStdError, n, predict };
+  if (x0 === 0 && y0 === 0) return fit;
+  // 先抵消两轴的大偏移，再加局部截距。远离样本、靠近原点时也用此截距。
+  const absoluteIntercept = detrend(x0, y0, slope) + intercept;
+  const absolutePredict = (x: number) => Math.abs(x) < Math.abs(x - x0)
+    ? slope * x + absoluteIntercept
+    : y0 + predict(x - x0);
   return {
-    slope,
-    intercept,
-    r2,
-    residualStdError,
-    n,
-    predict: (x: number) => slope * x + intercept,
+    ...fit,
+    intercept: absoluteIntercept,
+    predict: Object.assign(absolutePredict, {
+      local: { x: x0, y: y0, meanX, fit },
+      residual: (x: number, y: number) => residual(x - x0, y - y0),
+    }),
   };
 }
 
 /**
- * 95% 置信带半宽（mean response）。
+ * 均值响应的置信带半宽（默认 95%）。
  *
- * 公式：t(0.975, n-2) * s * sqrt(1/n + (x - x̄)² / Sxx)
- * t 分位用 Cornish–Fisher 展开近似，n ≥ 8 时误差 < 0.5%，足够画图；
- * n < 8 时退回保守常数，避免小样本给出过窄的带（比过宽更危险）。
+ * 公式：t((1 + level) / 2, n-2) * s * sqrt(1/n + (x - x̄)² / Sxx)
  */
 export function confidenceHalfWidth(
   fit: LinearFit,
@@ -93,17 +143,52 @@ export function confidenceHalfWidth(
   const { n, residualStdError } = fit;
   if (n < 3 || sxx <= 0) return 0;
   const t = tQuantile(level, n - 2);
-  const dx = x - meanX;
+  // 绝对均值可能不可表示；仅当调用方传入本拟合的均值时用未舍入的局部均值。
+  const local = fit.predict?.local;
+  const dx = local && meanX === local.x + local.meanX
+    ? x - local.x - local.meanX
+    : x - meanX;
   return t * residualStdError * Math.sqrt(1 / n + (dx * dx) / sxx);
 }
 
-/** 双尾 t 分位近似（Cornish–Fisher）。df 越大越接近正态。 */
+/**
+ * 小整数自由度的双尾 t 分位。令 t = √df · tan(θ)，则中心概率为
+ * ∫₀ᶿ cos^(df-1)(u) du / ∫₀^(π/2) cos^(df-1)(u) du。
+ * 用分部积分递推算面积，再在有界角度内二分，避免引入统计库。
+ */
+function smallSampleT(level: number, df: number): number {
+  const halfPi = Math.PI / 2;
+  const area = (theta: number): number => {
+    const sin = Math.sin(theta);
+    const cos = Math.cos(theta);
+    const power = df - 1;
+    let value = power % 2 === 0 ? theta : sin;
+    for (let k = 2 + (power % 2); k <= power; k += 2) {
+      value = (sin * cos ** (k - 1) + (k - 1) * value) / k;
+    }
+    return value;
+  };
+  // 与 inverseNormalCdf 的单尾上限一致，防止 level=1 得到无穷大。
+  const target = Math.min(level, 1 - 2e-12) * area(halfPi);
+  let lo = 0;
+  let hi = halfPi;
+  for (let i = 0; i < 52; i += 1) {
+    const mid = (lo + hi) / 2;
+    if (area(mid) < target) lo = mid;
+    else hi = mid;
+  }
+  return Math.sqrt(df) * Math.tan((lo + hi) / 2);
+}
+
+/** 双尾 t 分位。df 越大越接近正态。 */
 export function tQuantile(level: number, df: number): number {
-  const p = (1 + clamp01(level)) / 2; // 双尾 → 单尾
+  const confidence = clamp01(level);
+  if (confidence === 0) return 0;
+  const p = (1 + confidence) / 2; // 双尾 → 单尾
   const z = inverseNormalCdf(p);
   if (df <= 0) return z;
   if (df < 8) {
-    // 小样本保守放大，宁宽勿窄
+    // 保留原 95% 查表值；其余小样本置信度按实际 level 求解。
     const table: Record<number, number> = {
       1: 12.706,
       2: 4.303,
@@ -113,7 +198,11 @@ export function tQuantile(level: number, df: number): number {
       6: 2.447,
       7: 2.365,
     };
-    return table[Math.round(df)] ?? z * 1.15;
+    const reference = table[Math.round(df)] ?? z * 1.15;
+    if (confidence === 0.95 || !Number.isInteger(df)) return reference;
+    const value = smallSampleT(confidence, df);
+    // 表值舍入到三位小数，避免极接近 95% 时提高置信度反而缩窄置信带。
+    return confidence < 0.95 ? Math.min(value, reference) : Math.max(value, reference);
   }
   // Cornish–Fisher: t ≈ z + (z³+z)/(4df) + (5z⁵+16z³+3z)/(96df²)
   const z2 = z * z;
@@ -178,12 +267,13 @@ export function inverseNormalCdf(p: number): number {
 /** x 的均值与离差平方和（置信带计算的中间量）。 */
 export function meanAndSxx(xs: readonly number[]): { meanX: number; sxx: number } {
   if (xs.length === 0) return { meanX: 0, sxx: 0 };
-  let sum = 0;
-  for (const x of xs) sum += x;
-  const meanX = sum / xs.length;
-  let sxx = 0;
-  for (const x of xs) sxx += (x - meanX) ** 2;
-  return { meanX, sxx };
+  const { origin, mean, ss } = moments(xs);
+  return { meanX: origin + mean, sxx: ss };
+}
+
+/** 先在局部坐标求残差；绝对预测值可能已经被舍入成整数。 */
+export function residualAt(fit: LinearFit, x: number, y: number): number {
+  return fit.predict.residual?.(x, y) ?? y - fit.predict(x);
 }
 
 /** 残差序列。 */
@@ -191,7 +281,7 @@ export function residuals(
   points: readonly (readonly [number, number])[],
   fit: LinearFit,
 ): { x: number; r: number }[] {
-  return points.map(([x, y]) => ({ x, r: y - fit.predict(x) }));
+  return points.map(([x, y]) => ({ x, r: residualAt(fit, x, y) }));
 }
 
 /**

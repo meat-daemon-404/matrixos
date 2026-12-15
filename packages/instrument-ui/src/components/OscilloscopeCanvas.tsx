@@ -17,6 +17,7 @@ import {
   linearRegression,
   makeDemoSeries,
   meanAndSxx,
+  residualAt,
   residuals,
 } from '../lib/stats';
 import type { LinearFit } from '../lib/stats';
@@ -142,7 +143,7 @@ export function OscilloscopeCanvas({
   const [activePoint, setActivePoint] = useState<ScatterPoint | null>(null);
 
   // ---- 数据 ---------------------------------------------------------------
-  const data = useMemo<readonly ScatterPoint[]>(() => {
+  const source = useMemo<readonly ScatterPoint[]>(() => {
     if (points && points.length > 0) {
       return points.filter(
         (p) => Number.isFinite(p.x) && Number.isFinite(p.y),
@@ -159,17 +160,55 @@ export function OscilloscopeCanvas({
     return [];
   }, [demo, points]);
 
-  const computedFit = useMemo<LinearFit | null>(() => {
+  const sourceFit = useMemo<LinearFit | null>(() => {
     if (fit) return fit;
-    if (data.length < 2) return null;
-    return linearRegression(data.map((p) => [p.x, p.y] as const));
-  }, [data, fit]);
+    if (source.length < 2) return null;
+    return linearRegression(source.map((p) => [p.x, p.y] as const));
+  }, [source, fit]);
+
+  // 在局部坐标上生成 97 个带边界点及拟合曲线；只对外返回原始观测值。
+  const ox = sourceFit?.predict.local?.x ?? 0;
+  const oy = sourceFit?.predict.local?.y ?? 0;
+  const computedFit = sourceFit?.predict.local?.fit ?? sourceFit;
+  const data = useMemo(
+    () => ox || oy ? source.map(({ x, y }) => ({ x: x - ox, y: y - oy })) : source,
+    [ox, oy, source],
+  );
 
   const stats = useMemo(() => {
     const xs = data.map((p) => p.x);
     const { meanX, sxx } = meanAndSxx(xs);
     return { meanX, sxx };
   }, [data]);
+
+  // 绘制和命中测试共用同一个含置信带的数据域。
+  const domain = useMemo(() => {
+    const xsRaw = data.map((p) => p.x);
+    const ysRaw = data.map((p) => p.y);
+    const [x0, x1] = niceDomain(
+      xsRaw.length ? Math.min(...xsRaw) : 0,
+      xsRaw.length ? Math.max(...xsRaw) : 1,
+    );
+    let y0 = ysRaw.length ? Math.min(...ysRaw) : 0;
+    let y1 = ysRaw.length ? Math.max(...ysRaw) : 1;
+    if (computedFit && showConfidence) {
+      // 置信带会把 y 范围撑开，域必须把它算进去，否则带会被裁掉
+      for (const p of data) {
+        const half = confidenceHalfWidth(
+          computedFit,
+          p.x,
+          stats.meanX,
+          stats.sxx,
+          confidenceLevel,
+        );
+        const predicted = computedFit.predict(p.x);
+        y0 = Math.min(y0, predicted - half);
+        y1 = Math.max(y1, predicted + half);
+      }
+    }
+    const [y0n, y1n] = niceDomain(y0, y1);
+    return { x0, x1, y0n, y1n };
+  }, [data, computedFit, showConfidence, confidenceLevel, stats]);
 
   // ---- 绘制 ---------------------------------------------------------------
   const draw = useCallback(() => {
@@ -229,31 +268,7 @@ export function OscilloscopeCanvas({
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, cssW, cssH);
 
-    // 数据域
-    const xsRaw = data.map((p) => p.x);
-    const ysRaw = data.map((p) => p.y);
-    const [x0, x1] = niceDomain(
-      xsRaw.length ? Math.min(...xsRaw) : 0,
-      xsRaw.length ? Math.max(...xsRaw) : 1,
-    );
-    let y0 = ysRaw.length ? Math.min(...ysRaw) : 0;
-    let y1 = ysRaw.length ? Math.max(...ysRaw) : 1;
-    if (computedFit && showConfidence) {
-      // 置信带会把 y 范围撑开，域必须把它算进去，否则带会被裁掉
-      for (const p of data) {
-        const half = confidenceHalfWidth(
-          computedFit,
-          p.x,
-          stats.meanX,
-          stats.sxx,
-          confidenceLevel,
-        );
-        const predicted = computedFit.predict(p.x);
-        y0 = Math.min(y0, predicted - half);
-        y1 = Math.max(y1, predicted + half);
-      }
-    }
-    const [y0n, y1n] = niceDomain(y0, y1);
+    const { x0, x1, y0n, y1n } = domain;
 
     const sx = (x: number) => plotLeft + linearMap(x, x0, x1, 0, plotWidth);
     const sy = (y: number) => plotTop + linearMap(y, y0n, y1n, plotHeight, 0);
@@ -445,8 +460,8 @@ export function OscilloscopeCanvas({
 
     // ---- 悬停高亮点 -------------------------------------------------------
     if (activePoint) {
-      const px = sx(activePoint.x);
-      const py = sy(activePoint.y);
+      const px = sx(activePoint.x - ox);
+      const py = sy(activePoint.y - oy);
       ctx.save();
       ctx.strokeStyle = accentBright;
       ctx.lineWidth = 1;
@@ -554,6 +569,9 @@ export function OscilloscopeCanvas({
     computedFit,
     confidenceLevel,
     data,
+    domain,
+    ox,
+    oy,
     dpr,
     height,
     onDraw,
@@ -618,11 +636,7 @@ export function OscilloscopeCanvas({
         return;
       }
 
-      const xsRaw = data.map((p) => p.x);
-      const ysRaw = data.map((p) => p.y);
-      const [x0, x1] = niceDomain(Math.min(...xsRaw), Math.max(...xsRaw));
-      const [y0, y1] = niceDomain(Math.min(...ysRaw), Math.max(...ysRaw));
-
+      const { x0, x1, y0n: y0, y1n: y1 } = domain;
       const dataX = x0 + ((px - N.padLeft) / plotWidth) * (x1 - x0);
       const dataY = y1 - ((py - N.padTop) / plotHeight) * (y1 - y0);
 
@@ -638,7 +652,7 @@ export function OscilloscopeCanvas({
         const dist = dx * dx + dy * dy;
         if (dist < bestDist) {
           bestDist = dist;
-          best = p;
+          best = source[i] ?? null;
         }
       }
       if (best && bestDist < 900) {
@@ -649,7 +663,7 @@ export function OscilloscopeCanvas({
         onPointHover?.(null);
       }
     },
-    [activePoint, computedFit, data, onPointHover, residualRatio, showResiduals],
+    [activePoint, computedFit, data, domain, onPointHover, residualRatio, showResiduals, source],
   );
 
   const summary = useMemo(() => {
@@ -660,7 +674,10 @@ export function OscilloscopeCanvas({
     }`;
   }, [computedFit, confidenceLevel, data.length, showConfidence]);
 
-  const tableRows = useMemo(() => downsample(data, 200), [data]);
+  const hoverPercent = activePoint
+    ? clamp(((activePoint.x - ox - domain.x0) / (domain.x1 - domain.x0)) * 100, 0, 100)
+    : 0;
+  const tableRows = useMemo(() => downsample(source, 200), [source]);
 
   return (
     <div
@@ -718,22 +735,18 @@ export function OscilloscopeCanvas({
             <span
               className="iu-scope__tooltip"
               style={{
-                left: `${clamp(
-                  ((activePoint.x - (data[0]?.x ?? 0)) /
-                    Math.max(1e-9, (data[data.length - 1]?.x ?? 1) - (data[0]?.x ?? 0))) *
-                    100,
-                  0,
-                  100,
-                )}%`,
+                left: `${hoverPercent}%`,
+                transform: `translateX(-${hoverPercent}%)`,
               }}
               aria-hidden="true"
             >
               <span className="iu-num">
-                x {formatFixed(activePoint.x, 3)} · y {formatFixed(activePoint.y, 3)}
+                {ox ? 'Δx' : 'x'} {formatFixed(activePoint.x - ox, 3)} ·{' '}
+                {oy ? 'Δy' : 'y'} {formatFixed(activePoint.y - oy, 3)}
               </span>
-              {computedFit ? (
+              {sourceFit ? (
                 <span className="iu-scope__tooltip-res">
-                  r {formatSignedLocal(activePoint.y - computedFit.predict(activePoint.x))}
+                  r {formatSignedLocal(residualAt(sourceFit, activePoint.x, activePoint.y))}
                 </span>
               ) : null}
             </span>
@@ -741,6 +754,8 @@ export function OscilloscopeCanvas({
         </div>
 
         <div className="iu-scope__legend" aria-hidden="true">
+          {ox !== 0 && <span className="iu-scope__legend-item">Δx = x − ({ox})</span>}
+          {oy !== 0 && <span className="iu-scope__legend-item">Δy = y − ({oy})</span>}
           <span className="iu-scope__legend-item">
             <span className="iu-scope__swatch is-scatter" />散点
           </span>
@@ -763,9 +778,9 @@ export function OscilloscopeCanvas({
 
       <p className="iu-sr-only" id={`${uid}-desc`}>
         {summary}
-        {computedFit
-          ? `；斜率 ${formatFixed(computedFit.slope, 4)}，截距 ${formatFixed(
-              computedFit.intercept,
+        {sourceFit
+          ? `；斜率 ${formatFixed(sourceFit.slope, 4)}，截距 ${formatFixed(
+              sourceFit.intercept,
               4,
             )}`
           : ''}
@@ -789,7 +804,7 @@ export function OscilloscopeCanvas({
                 <td>{index + 1}</td>
                 <td>{formatFixed(row.x, 4)}</td>
                 <td>{formatFixed(row.y, 4)}</td>
-                {computedFit ? <td>{formatFixed(row.y - computedFit.predict(row.x), 4)}</td> : null}
+                {sourceFit ? <td>{formatFixed(residualAt(sourceFit, row.x, row.y), 4)}</td> : null}
               </tr>
             ))}
           </tbody>
